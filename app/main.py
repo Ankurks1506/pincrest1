@@ -1,8 +1,10 @@
+import csv
+import io
 import json
 import logging
 from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -36,7 +38,7 @@ async def lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(title="Pinecrest Gravity Service", version="2.0.0", lifespan=lifespan)
+app = FastAPI(title="Pinecrest Gravity Service", version="2.1.0", lifespan=lifespan)
 
 
 def get_session():
@@ -221,6 +223,71 @@ def worklist(
         "count": len(ranked[:limit]),
         "data": ranked[:limit],
     }
+
+
+@app.get("/v1/exports/sms")
+def export_sms_csv(
+    tenant_id: str = Depends(scoped_tenant),
+    session: Session = Depends(get_session),
+):
+    if not config.enable_sms_export:
+        raise HTTPException(status_code=503, detail="SMS export is disabled")
+
+    rows = session.scalars(
+        select(GoldenMember)
+        .where(
+            GoldenMember.tenant_id == tenant_id,
+            GoldenMember.enrollment_status == "active",
+            GoldenMember.opt_out_status == "no",
+            GoldenMember.phone_valid.is_(True),
+        )
+        .order_by(GoldenMember.member_id)
+    ).all()
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["member_id", "phone", "preferred_language", "open_gaps"])
+
+    exported_count = 0
+    for member in rows:
+        gaps = json.loads(member.open_gaps_json)
+        if not gaps:
+            continue
+        writer.writerow(
+            [
+                member.member_id,
+                member.phone_raw,
+                member.preferred_language,
+                ";".join(gaps),
+            ]
+        )
+        exported_count += 1
+
+    session.add(
+        AuditEvent(
+            tenant_id=tenant_id,
+            event_type="sms_export",
+            entity_id=f"sms_export:{exported_count}",
+            detail_json=json.dumps({"exported_count": exported_count, "format": "csv"}),
+        )
+    )
+    session.commit()
+
+    logger.info(
+        "sms_export_generated",
+        extra={
+            "tenant_id": tenant_id,
+            "merged_count": exported_count,
+            "event": "sms_export",
+        },
+    )
+
+    buf.seek(0)
+    return StreamingResponse(
+        iter([buf.getvalue()]),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="corvana_sms_export.csv"'},
+    )
 
 
 @app.post("/v1/outcomes", status_code=201)
