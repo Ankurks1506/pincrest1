@@ -7,6 +7,7 @@ class AppConfig(BaseSettings):
     data_dir: str = "./data"
     bearer_token: str = ""
     log_level: str = "INFO"
+    enable_sms_export: bool = True
 
     model_config = SettingsConfigDict(env_prefix="PINECREST_")
 
